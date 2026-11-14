@@ -57,7 +57,18 @@ CONFIGURE_ARGS=(
     "--enable-decoder=av1"
     "--enable-decoder=opus"
     "--enable-decoder=aac"
-    "--enable-decoder=flac"
+    "--enable-decoder=flac",
+    # PC-side hardware decode: --enable-d3d11va enables the avutil D3D11
+    # device; the per-decoder hwaccel configs below are what actually makes
+    # the h264/hevc decoders output D3D11 frames (without them the decoder
+    # silently falls back to software pixel formats).
+    "--enable-d3d11va"
+    "--enable-hwaccel=h264_d3d11va"
+    "--enable-hwaccel=hevc_d3d11va"
+    "--enable-hwaccel=h264_d3d11va2"
+    "--enable-hwaccel=hevc_d3d11va2"
+    "--enable-parser=h264"
+    "--enable-parser=hevc"
 )
 
 if [[ "$TARGET_OS" == "windows-x64" ]]; then

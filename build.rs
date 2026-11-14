@@ -1,4 +1,11 @@
 fn main() {
+    // D3D11VA 硬解(Windows):FFmpeg 静态库引用的系统库
+    #[cfg(target_os = "windows")]
+    {
+        println!("cargo:rustc-link-lib=dylib=d3d11");
+        println!("cargo:rustc-link-lib=dylib=dxgi");
+    }
+
     #[cfg(target_os = "linux")]
     {
         pkg_config::probe_library("x11").expect("Failed to find libX11 via pkg-config");

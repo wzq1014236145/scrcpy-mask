@@ -12,3 +12,7 @@ assets/lib
 .codex
 AGENTS.md
 CLAUDE.md
+
+# local build artifacts
+/build-local/
+/probe.h264

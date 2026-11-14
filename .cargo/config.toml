@@ -1,0 +1,5 @@
+# Build-speed tuning. Windows/MSVC only — other platforms untouched.
+[target.x86_64-pc-windows-msvc]
+# rust-lld ships with the toolchain and links this ~50MB binary much faster
+# than link.exe. Remove this file section if a future toolchain breaks it.
+linker = "rust-lld"

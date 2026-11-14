@@ -66,17 +66,25 @@ debug-assertions = false
 pkg-config = "0.3"
 
 # Enable a small amount of optimization in the dev profile.
+# line-tables-only: panic backtraces still work, full debug info is skipped
+# (this crate's debug info alone is >100MB and dominates compile time).
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only" 
 
 # Enable a large amount of optimization in the dev profile for dependencies.
 [profile.dev.package."*"]
 opt-level = 3
 
+# thin-LTO + 16 codegen units + incremental: keeps most of the size win of
+# fat LTO with one codegen unit while cutting link time from ~6min to ~1-2min
+# on a 24-core machine. For an official release zip, temporarily set
+# lto = true / codegen-units = 1 and rebuild once.
 [profile.release]
 opt-level = 'z'
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
+incremental = true
 
 [package.metadata.bundle]
 name = "scrcpy-mask"

@@ -544,11 +544,41 @@ impl ScrcpyConnection {
     }
 }
 
+/// 帧率诊断:每 3 秒输出一次实际解码帧率。
+fn video_fps_tick() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_START: AtomicU64 = AtomicU64::new(0);
+    let n = FRAME_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_LOG.load(Ordering::Relaxed);
+    if last == 0 {
+        LAST_LOG.store(now_ms, Ordering::Relaxed);
+        WINDOW_START.store(now_ms, Ordering::Relaxed);
+    } else if now_ms - last >= 3000 {
+        let start = WINDOW_START.swap(now_ms, Ordering::Relaxed);
+        let fps = (n - 1) as f64 * 1000.0 / (now_ms - start) as f64;
+        log::info!("[VideoFPS] {fps:.1} fps");
+        LAST_LOG.store(now_ms, Ordering::Relaxed);
+    }
+}
+
 fn drain_video_decoder(video_decoder: &mut VideoDecoder, v_tx: &LatestVideoFrame) -> bool {
     loop {
         let mut decoded = frame::Video::empty();
         match video_decoder.decoder.receive_frame(&mut decoded) {
             Ok(()) => {
+                video_fps_tick();
+                // D3D11 硬解:硬件帧转移到系统内存(NV12)后原位替换,
+                // 下游格式检测/渲染路径无感
+                if let Err(e) = video_decoder.transfer_hw_frame(&mut decoded) {
+                    log::warn!("[Controller] D3D11VA frame transfer failed: {e}");
+                    continue;
+                }
                 let format_changed = match video_decoder.update(&decoded) {
                     Ok(changed) => changed,
                     Err(e) => {
