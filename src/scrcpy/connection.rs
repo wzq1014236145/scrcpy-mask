@@ -548,22 +548,22 @@ impl ScrcpyConnection {
 fn video_fps_tick() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
-    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
-    static WINDOW_START: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_START_MS: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_START_N: AtomicU64 = AtomicU64::new(0);
     let n = FRAME_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let last = LAST_LOG.load(Ordering::Relaxed);
-    if last == 0 {
-        LAST_LOG.store(now_ms, Ordering::Relaxed);
-        WINDOW_START.store(now_ms, Ordering::Relaxed);
-    } else if now_ms - last >= 3000 {
-        let start = WINDOW_START.swap(now_ms, Ordering::Relaxed);
-        let fps = (n - 1) as f64 * 1000.0 / (now_ms - start) as f64;
+    let start_ms = WINDOW_START_MS.load(Ordering::Relaxed);
+    if start_ms == 0 {
+        WINDOW_START_MS.store(now_ms, Ordering::Relaxed);
+        WINDOW_START_N.store(n, Ordering::Relaxed);
+    } else if now_ms - start_ms >= 3000 {
+        let start_n = WINDOW_START_N.swap(n, Ordering::Relaxed);
+        let start = WINDOW_START_MS.swap(now_ms, Ordering::Relaxed);
+        let fps = (n - start_n) as f64 * 1000.0 / (now_ms - start) as f64;
         log::info!("[VideoFPS] {fps:.1} fps");
-        LAST_LOG.store(now_ms, Ordering::Relaxed);
     }
 }
 
