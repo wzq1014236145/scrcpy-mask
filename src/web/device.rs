@@ -227,6 +227,10 @@ async fn _control_device(
             if local_config.video_max_fps > 0 {
                 args.push(format!("max_fps={}", local_config.video_max_fps));
             }
+            // CBR rate control flattens VBR overshoot bursts (observed up to
+            // 130% of target bitrate during heavy motion, causing adbd queueing
+            // latency spikes); keep scrcpy's default 10s GOP explicitly.
+            args.push("video_codec_options=bitrate-mode=2,i-frame-interval=10".to_string());
         }
         if audio {
             socket_id.push("main_audio".to_string());

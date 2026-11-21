@@ -61,7 +61,7 @@ $sw = [System.Diagnostics.Stopwatch]::StartNew()
 & cargo build --release --manifest-path (Join-Path $Root "Cargo.toml")
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 $sw.Stop()
-Write-Host ("[build-app] release build: {0:mm\ min\ ss\ s}" -f $sw.Elapsed)
+Write-Host ("[build-app] release build: " + [int][Math]::Floor($sw.Elapsed.TotalMinutes) + " min " + $sw.Elapsed.Seconds + " s")
 
 # --- deploy ----------------------------------------------------------------
 if (-not $NoDeploy) {
