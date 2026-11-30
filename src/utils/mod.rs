@@ -66,11 +66,65 @@ fn get_base_root() -> PathBuf {
     }
     #[cfg(not(debug_assertions))]
     {
-        env::current_exe()
-            .expect(rust_i18n::t!("utils.cannotGetCurrentExePath").as_ref())
-            .parent()
-            .expect(rust_i18n::t!("utils.noParentDirectory").as_ref())
-            .to_path_buf()
+        release_base_root()
+    }
+}
+
+/// Locate the app root for release builds: the directory that holds `assets/`
+/// (web UI, scrcpy server jar, bundled adb). Normally that is the exe's own
+/// directory (installed / build-local layout: `<root>/scrcpy-mask.exe` +
+/// `<root>/assets/`). When the exe is run straight out of the cargo build dir
+/// (`target/release/scrcpy-mask.exe`) the assets live several levels up in
+/// the project root, so walk upwards until `assets/web/index.html` is found.
+fn release_base_root() -> PathBuf {
+    let exe = env::current_exe().expect(rust_i18n::t!("utils.cannotGetCurrentExePath").as_ref());
+    let exe_dir = exe
+        .parent()
+        .expect(rust_i18n::t!("utils.noParentDirectory").as_ref());
+    if let Some(root) = find_assets_root(exe_dir) {
+        return root;
+    }
+    // No assets anywhere up the tree (exe copied without assets): keep the
+    // legacy exe-dir root so callers surface their usual file-not-found
+    // errors instead of a confusing 404 from the web server.
+    exe_dir.to_path_buf()
+}
+
+/// First ancestor of `start` (inclusive) containing `assets/web/index.html`.
+fn find_assets_root(start: &Path) -> Option<PathBuf> {
+    let mut dir = Some(start);
+    while let Some(d) = dir {
+        if d.join("assets").join("web").join("index.html").is_file() {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_assets_root_walks_up_to_the_directory_with_assets() {
+        let tmp = std::env::temp_dir().join("scrcpy-mask-root-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("proj");
+        let web = root.join("assets").join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::File::create(web.join("index.html")).unwrap();
+
+        // exe next to assets -> immediate hit
+        assert_eq!(find_assets_root(&root), Some(root.clone()));
+        // exe nested deep inside (target/release layout) -> walks up
+        let deep = root.join("target").join("release");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(find_assets_root(&deep), Some(root.clone()));
+        // nothing up the tree -> None (path cannot exist, so no false hit)
+        assert_eq!(find_assets_root(Path::new("\\\\.\\does-not-exist")), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
