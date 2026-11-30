@@ -25,6 +25,7 @@ use crate::{
         controller::ControllerCommand,
         device_action,
         media::AudioCodec,
+        pointer_display,
     },
     utils::{relate_to_root_path, share::ControlledDevice},
     web::{JsonResponse, WebServerError, ws::WebSocketNotification},
@@ -167,6 +168,28 @@ async fn _control_device(
         "[WebServe] {}",
         t!("web.device.reverseSuccess", remote => remote, local => local)
     );
+
+    // Physical-screen pointer display (optional MaskPointer APK): mirror one
+    // more reverse port and (re)start the overlay service. Best effort by
+    // design - a missing APK must never block the control connection.
+    if Device::reverse(
+        &device_id,
+        &format!("tcp:{}", pointer_display::DEVICE_PORT),
+        &format!("tcp:{}", pointer_display::HOST_PORT),
+    )
+    .is_ok()
+    {
+        pointer_display::ensure_listener();
+        let mut out = Vec::new();
+        let _ = Device::shell(
+            &device_id,
+            [concat!(
+                "appops set org.scrcpymask.pointer SYSTEM_ALERT_WINDOW allow;",
+                " am start -n org.scrcpymask.pointer/.PointerActivity",
+            )],
+            &mut out,
+        );
+    }
 
     let mut args = [
         "CLASSPATH=/data/local/tmp/scrcpy-server.jar",

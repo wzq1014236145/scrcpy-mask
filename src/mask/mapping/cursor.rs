@@ -16,7 +16,7 @@ use crate::{
         ui::basic::{MaskContentEntity, TITLEBAR_HEIGHT},
     },
     scrcpy::{constant::MotionEventAction, control_msg::ScrcpyControlMsg},
-    utils::ChannelSenderCS,
+    utils::{share::ControlledDevice, ChannelSenderCS},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -110,6 +110,10 @@ impl Plugin for CursorPlugins {
                 sync_virtual_cursor
                     .in_set(CursorFrameSet::SyncVirtualCursor)
                     .run_if(in_state(CursorState::Normal)),
+            )
+            .add_systems(
+                Update,
+                sync_pointer_display.run_if(not(in_state(MappingState::Stop))),
             )
             .add_systems(
                 Update,
@@ -337,9 +341,19 @@ fn sync_normal_cursor_capture_window(
     mut cursor_pos: ResMut<CursorPosition>,
     mask_size: Res<MaskSize>,
     titlebar_state: Res<TitlebarState>,
+    mapping_state: Res<State<MappingState>>,
 ) {
     let (mut window, mut cursor_options) = window.into_inner();
-    let active = normal_capture.is_active() && window.focused;
+    // While plain mapping (Normal) is on, always capture: the physical cursor
+    // must not leave the mask window, else slipping past an edge stops the
+    // pointer stream and reads as the measured "edge lag" (freeze -> vanish ->
+    // jump). Owners (observation/cast_spell) capture the same way; without
+    // any owner the capture simply follows the mapped virtual cursor.
+    // Focus loss switches to MappingState::Stop (handle_window_focus), which
+    // clears the capture - Alt+Tab out/in keeps working.
+    let active = (normal_capture.is_active()
+        || *mapping_state.get() == MappingState::Normal)
+        && window.focused;
 
     if active && !normal_capture.grabbed {
         if let Some(pos) = window.cursor_position() {
@@ -364,6 +378,83 @@ fn sync_normal_cursor_capture_window(
         normal_capture.grabbed = false;
         normal_capture.skip_next_nonzero_motion = false;
     }
+}
+
+/// Streams the (virtual) cursor position to the physical-screen pointer
+/// overlay (MaskPointer APK), every frame while mapping is active. The
+/// mask window is aspect-locked to the device, so screen = cursor * device
+/// / mask. While this stream is alive it owns the display: touch mirroring
+/// in control_writer yields, so mapped button presses never yank the
+/// on-screen pointer away from the cursor.
+///
+/// Only streams while the PC cursor actually engages the mask: hovering it
+/// or in FPS/captured state. Outside that the stream stops and the APK's
+/// 250ms watchdog hides the icon, so no stray pointer sits on the phone.
+/// After the PC cursor leaves the mask window (hover mode, typically pressed
+/// against an edge), keep streaming the clamped position for this long before
+/// letting the stream stop and the APK's 250ms watchdog hide the icon. Covers
+/// transient edge slips without leaving a stray pointer while the user is on
+/// the desktop.
+const POINTER_DISENGAGE_GRACE: Duration = Duration::from_millis(1500);
+
+fn sync_pointer_display(
+    cursor_pos: Res<CursorPosition>,
+    mask_size: Res<MaskSize>,
+    mapping_state: Res<State<MappingState>>,
+    cursor_state: Res<State<CursorState>>,
+    normal_capture: Res<NormalCursorCapture>,
+    window: Single<&Window>,
+    mut last_engaged: Local<Option<Instant>>,
+) {
+    if mapping_state.get() == &MappingState::Stop {
+        return;
+    }
+    match cursor_state.get() {
+        // FPS view-lock: hide the on-screen pointer entirely, but keep the
+        // touch mirror suppressed (FPS touches must not drag the icon around).
+        CursorState::Fps => {
+            crate::scrcpy::pointer_display::send_suppress();
+            return;
+        }
+        CursorState::Normal => {
+            if !(normal_capture.grabbed || window.cursor_position().is_some()) {
+                // Cursor outside the mask window. If it just left (edge slip),
+                // keep feeding the display at the clamped position so the icon
+                // freezes at the edge instead of vanishing (freeze -> vanish ->
+                // jump was the measured "edge lag"). send_cursor's dedup keeps
+                // this to ~5 frames/sec; past the grace window the stream stops
+                // and the icon hides as designed.
+                let in_grace = last_engaged
+                    .is_some_and(|at| at.elapsed() < POINTER_DISENGAGE_GRACE);
+                let pos = clamped_virtual_cursor_pos(cursor_pos.0, mask_size.0);
+                if !in_grace || pos == Vec2::ZERO {
+                    return;
+                }
+                let Some(device) = ControlledDevice::get_main_device_blocking() else {
+                    return;
+                };
+                let (dw, dh) = device.device_size;
+                if dw > 0 && dh > 0 && mask_size.0.x > 0.0 && mask_size.0.y > 0.0 {
+                    crate::scrcpy::pointer_display::send_cursor(
+                        (pos.x * dw as f32 / mask_size.0.x) as i32,
+                        (pos.y * dh as f32 / mask_size.0.y) as i32,
+                    );
+                }
+                return;
+            }
+        }
+    }
+    *last_engaged = Some(Instant::now());
+    let Some(device) = ControlledDevice::get_main_device_blocking() else {
+        return;
+    };
+    let (dw, dh) = device.device_size;
+    if dw == 0 || dh == 0 || mask_size.0.x <= 0.0 || mask_size.0.y <= 0.0 {
+        return;
+    }
+    let sx = (cursor_pos.0.x * dw as f32 / mask_size.0.x) as i32;
+    let sy = (cursor_pos.0.y * dh as f32 / mask_size.0.y) as i32;
+    crate::scrcpy::pointer_display::send_cursor(sx, sy);
 }
 
 fn sync_virtual_cursor(

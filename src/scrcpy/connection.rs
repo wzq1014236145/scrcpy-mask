@@ -31,6 +31,7 @@ use crate::{
             AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioCompensation, AudioSampleQueue,
             ScrcpyAudioPlayer,
         },
+        constant::MotionEventAction,
         control_msg::{ScrcpyControlMsg, ScrcpyDeviceMsg},
         media::{
             AudioCodec, AudioDecoder, SC_CODEC_ID_AAC, SC_CODEC_ID_AV1, SC_CODEC_ID_FLAC,
@@ -38,6 +39,7 @@ use crate::{
             VideoDecoder, VideoMsg, YuvColorInfo, YuvMatrix, YuvPlaneLayout, YuvRange,
             read_media_packet,
         },
+        pointer_display,
     },
     utils::{LatestVideoFrame, share::ControlledDevice},
 };
@@ -104,13 +106,48 @@ impl ScrcpyConnection {
                     router.set_geometry(geometry)
                 }
                 result = cs_rx.recv() => match result {
-                    Ok(msg) => match router.route(msg) {
-                        Ok(data) => data,
-                        Err(error) => {
-                            log::error!("[Touch] {}. Disconnecting to release contacts.", error);
-                            break;
+                    Ok(msg) => {
+                        // Mirror injected coordinates to the physical-screen
+                        // pointer overlay before routing consumes the message.
+                        // Same scaling math as TouchRouter: x * screen / frame.
+                        let geometry = *watch_rx.borrow();
+                        if geometry.valid() {
+                            match &msg {
+                                ScrcpyControlMsg::InjectTouchEvent { action, x, y, w, h, .. }
+                                    if *w >= 2 && *h >= 2 =>
+                                {
+                                    let sx = (i64::from(*x) * i64::from(geometry.width)
+                                        / i64::from(*w)) as i32;
+                                    let sy = (i64::from(*y) * i64::from(geometry.height)
+                                        / i64::from(*h)) as i32;
+                                    match action {
+                                        MotionEventAction::Down
+                                        | MotionEventAction::Move => {
+                                            pointer_display::send_touch(sx, sy, true);
+                                        }
+                                        MotionEventAction::Up => pointer_display::hide_touch(),
+                                    }
+                                }
+                                ScrcpyControlMsg::InjectScrollEvent { x, y, w, h, .. }
+                                    if *w >= 2 && *h >= 2 =>
+                                {
+                                    let sx = (i64::from(*x) * i64::from(geometry.width)
+                                        / i64::from(*w)) as i32;
+                                    let sy = (i64::from(*y) * i64::from(geometry.height)
+                                        / i64::from(*h)) as i32;
+                                    pointer_display::send_touch(sx, sy, false);
+                                }
+                                _ => {}
+                            }
                         }
-                    },
+                        match router.route(msg) {
+                            Ok(data) => data,
+                            Err(error) => {
+                                log::error!("[Touch] {}. Disconnecting to release contacts.", error);
+                                break;
+                            }
+                        }
+                    }
                     Err(RecvError::Lagged(skipped)) => {
                         log::warn!("[Touch] Lost {} events; releasing all contacts", skipped);
                         // Discard the stale tail: a queued DOWN after a dropped UP
