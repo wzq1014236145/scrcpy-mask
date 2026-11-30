@@ -206,6 +206,8 @@
     "parseHeightFailed": "解析高度失败",
     "getScreenSizeFailed": "获取屏幕尺寸失败",
     "adbNotFound": "未找到 adb",
+    "adbServerUnreachable": "无法连接 adb 服务器",
+    "adbUnexpectedResponse": "adb 服务器响应异常",
     "killServerFailed": "终止 adb 服务器失败",
     "parseDeviceAddressFailed": "解析设备地址失败",
     "connectDeviceFailed": "连接设备失败",

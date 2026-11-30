@@ -206,6 +206,8 @@
     "parseHeightFailed": "Failed to parse height",
     "getScreenSizeFailed": "Failed to get screen size",
     "adbNotFound": "adb not found",
+    "adbServerUnreachable": "Failed to connect to adb server",
+    "adbUnexpectedResponse": "Unexpected response from adb server",
     "killServerFailed": "Failed to kill adb server",
     "parseDeviceAddressFailed": "Failed to parse device address",
     "connectDeviceFailed": "Failed to connect to device",

@@ -206,6 +206,8 @@
     "parseHeightFailed": "高さの解析に失敗しました",
     "getScreenSizeFailed": "画面サイズの取得に失敗しました",
     "adbNotFound": "adb が見つかりません",
+    "adbServerUnreachable": "adb サーバーに接続できません",
+    "adbUnexpectedResponse": "adb サーバーから予期しない応答です",
     "killServerFailed": "adb サーバーの終了に失敗しました",
     "parseDeviceAddressFailed": "デバイスアドレスの解析に失敗しました",
     "connectDeviceFailed": "デバイスへの接続に失敗しました",

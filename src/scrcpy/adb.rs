@@ -1,4 +1,4 @@
-use adb_client::{ADBDeviceExt, server::ADBServer, server_device::ADBServerDevice};
+use adb_client::{ADBDeviceExt, server_device::ADBServerDevice};
 use rust_i18n::t;
 use serde::Serialize;
 use tokio::{
@@ -6,12 +6,13 @@ use tokio::{
     task::JoinHandle,
 };
 
-use std::io::{Result as IoResult, Write};
+use std::io::{Read, Result as IoResult, Write};
 use std::{
     fs::File,
     io::Cursor,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream},
     path::Path,
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -170,9 +171,26 @@ impl Device {
     }
 }
 
+/// A client for the local adb server (smart-socket protocol).
+///
+/// Device-listing, connect, pair and kill are implemented directly against
+/// the server socket instead of through the `adb_client` crate, because the
+/// crate chokes on two real-world cases (verified against platform-tools 37):
+///
+/// - `host:devices` lines whose serial contains a space: wireless-debugging
+///   devices auto-connected over mDNS get deduplicated by adb as
+///   `adb-<guid> (2)._adb-tls-connect._tcp`, which fails the crate's
+///   `^(\S+)\t(\w+)$` regex and makes the WHOLE device list error out
+///   ("Regex parsing error: missing field");
+/// - `host:connect:` / `host:pair:` are *services* (see AOSP `services.cpp`):
+///   after `OKAY`, a failure is reported as `FAIL` + hex-length + reason. The
+///   crate reads those 4 bytes as a hex length, so every failure surfaces as
+///   the meaningless "invalid digit found in string" instead of the actual
+///   reason.
 pub struct Adb {
-    pub server: ADBServer,
     pub adb_path: String,
+    /// Address of the local adb server (honors `ANDROID_ADB_SERVER_HOST/PORT`).
+    server_addr: SocketAddrV4,
 }
 
 impl Adb {
@@ -202,26 +220,94 @@ impl Adb {
             .unwrap_or(5037);
 
         Self {
-            server: ADBServer::new_from_path(SocketAddrV4::new(ip, port), Some(adb_path.clone())),
+            server_addr: SocketAddrV4::new(ip, port),
             adb_path,
         }
     }
 
+    /// Open a TCP connection to the adb server, starting the server via the
+    /// adb CLI if it is not running yet.
+    fn connect_to_server(&self) -> Result<TcpStream, String> {
+        if let Ok(stream) = TcpStream::connect(self.server_addr) {
+            return Ok(stream);
+        }
+
+        let mut command = std::process::Command::new(&self.adb_path);
+        command.arg("start-server");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: never flash a console prompt
+            command.creation_flags(0x08000000);
+        }
+        let output = command
+            .output()
+            .map_err(|e| format!("{}: {}", t!("adb.adbNotFound"), e))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{}: {}",
+                t!("adb.adbServerUnreachable"),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+
+        TcpStream::connect(self.server_addr)
+            .map_err(|e| format!("{}: {}", t!("adb.adbServerUnreachable"), e))
+    }
+
+    /// Send a hex-length-prefixed host command and read the response.
+    ///
+    /// After the initial `OKAY`/`FAIL` status, `expect_body` controls whether a
+    /// hex-length-prefixed payload is expected. Service commands (`connect`,
+    /// `pair`) report failures *after* `OKAY` as `FAIL` + hex-length + reason,
+    /// which is handled here.
+    fn host_command(&self, command: &str, expect_body: bool) -> Result<Vec<u8>, String> {
+        let mut stream = self.connect_to_server()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .and_then(|_| stream.set_write_timeout(Some(Duration::from_secs(10))))
+            .map_err(|e| e.to_string())?;
+
+        let request = format!("{:04x}{}", command.len(), command);
+        stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
+
+        let mut status = [0u8; 4];
+        stream.read_exact(&mut status).map_err(|e| e.to_string())?;
+        match status.as_ref() {
+            b"OKAY" => {}
+            b"FAIL" => {
+                let reason = read_hexlen_body(&mut stream)?;
+                return Err(String::from_utf8_lossy(&reason).trim().to_string());
+            }
+            _ => {
+                return Err(format!(
+                    "{}: {:?}",
+                    t!("adb.adbUnexpectedResponse"),
+                    String::from_utf8_lossy(&status)
+                ))
+            }
+        }
+
+        if !expect_body {
+            // e.g. `host:kill`: the server closes the connection right after OKAY.
+            return Ok(Vec::new());
+        }
+
+        let body = read_service_body(&mut stream)?;
+        Ok(body)
+    }
+
     pub fn devices(&mut self) -> Result<Vec<Device>, String> {
-        let device_list = self.server.devices().map_err(|e| e.to_string())?;
-        Ok(device_list
-            .iter()
-            .map(|d| Device {
-                id: d.identifier.clone(),
-                status: d.state.to_string(),
-            })
-            .collect::<Vec<_>>())
+        // Serials may contain spaces (see struct docs), so parse each line
+        // loosely instead of letting one odd entry fail the whole list.
+        let body = self.host_command("host:devices", true)?;
+        Ok(parse_devices_body(&body))
     }
 
     pub fn kill_server(&mut self) -> Result<(), String> {
-        self.server
-            .kill()
-            .map_err(|e| format!("{}': {}", t!("adb.killServerFailed"), e))
+        self.host_command("host:kill", false)
+            .map(|_| ())
+            .map_err(|e| format!("{}: {}", t!("adb.killServerFailed"), e))
     }
 
     pub fn restart_server(&mut self) -> Result<Vec<Device>, String> {
@@ -234,9 +320,20 @@ impl Adb {
             .parse::<SocketAddrV4>()
             .map_err(|e| format!("{}: {}", t!("adb.parseDeviceAddressFailed"), e))?;
 
-        self.server
-            .connect_device(socket_addr)
-            .map_err(|e| format!("{} '{}': {}", t!("adb.connectDeviceFailed"), address, e))
+        let response = self
+            .host_command(&format!("host:connect:{socket_addr}"), true)
+            .map_err(|e| format!("{} '{}': {}", t!("adb.connectDeviceFailed"), address, e))?;
+        let response = String::from_utf8_lossy(&response);
+        if response.starts_with("connected to") || response.starts_with("already connected to") {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} '{}': {}",
+                t!("adb.connectDeviceFailed"),
+                address,
+                response.trim()
+            ))
+        }
     }
 
     pub fn pair_device(&mut self, address: &str, code: &str) -> Result<(), String> {
@@ -244,10 +341,87 @@ impl Adb {
             .parse::<SocketAddrV4>()
             .map_err(|e| format!("{}: {}", t!("adb.parseDeviceAddressFailed"), e))?;
 
-        self.server
-            .pair(socket_addr, code.to_string())
-            .map_err(|e| format!("{} '{}': {}", t!("adb.pairFailed"), address, e))
+        let response = self
+            .host_command(&format!("host:pair:{code}:{socket_addr}"), true)
+            .map_err(|e| format!("{} '{}': {}", t!("adb.pairFailed"), address, e))?;
+        let response = String::from_utf8_lossy(&response);
+        if response.starts_with("Successfully paired to") {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} '{}': {}",
+                t!("adb.pairFailed"),
+                address,
+                response.trim()
+            ))
+        }
     }
+}
+
+/// Read a hex-length-prefixed payload (the smart-socket string format, see
+/// AOSP `adb_io.cpp: SendProtocolString`).
+fn read_hexlen_body(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut len_bytes = [0u8; 4];
+    stream
+        .read_exact(&mut len_bytes)
+        .map_err(|e| format!("connection to adb server broken: {e}"))?;
+    let len = usize::from_str_radix(String::from_utf8_lossy(&len_bytes).trim(), 16)
+        .map_err(|e| format!("invalid adb response length: {e}"))?;
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        stream
+            .read_exact(&mut body)
+            .map_err(|e| format!("connection to adb server broken: {e}"))?;
+    }
+    Ok(body)
+}
+
+/// Read the payload a service produces after `OKAY`: either a plain
+/// hex-length-prefixed body (success), or `FAIL` + hex-length + reason
+/// (failure — see AOSP `adb_io.cpp: SendFail`).
+fn read_service_body(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut peek = [0u8; 4];
+    stream
+        .read_exact(&mut peek)
+        .map_err(|e| format!("connection to adb server broken: {e}"))?;
+    if &peek == b"FAIL" {
+        let reason = read_hexlen_body(stream)?;
+        return Err(String::from_utf8_lossy(&reason).trim().to_string());
+    }
+    let len = usize::from_str_radix(String::from_utf8_lossy(&peek).trim(), 16)
+        .map_err(|e| format!("invalid adb response length: {e}"))?;
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        stream
+            .read_exact(&mut body)
+            .map_err(|e| format!("connection to adb server broken: {e}"))?;
+    }
+    Ok(body)
+}
+
+/// Parse the raw `host:devices` response body (lines of `serial\tstate`).
+/// Malformed lines are skipped with a warning so one odd entry can never
+/// break the whole list.
+fn parse_devices_body(body: &[u8]) -> Vec<Device> {
+    String::from_utf8_lossy(body)
+        .lines()
+        .filter_map(|line| {
+            let Some((id, status)) = line.split_once('\t') else {
+                if !line.trim().is_empty() {
+                    log::warn!("[Adb] Unrecognized adb devices line: {line:?}");
+                }
+                return None;
+            };
+            if id.is_empty() || status.is_empty() {
+                log::warn!("[Adb] Unrecognized adb devices line: {line:?}");
+                return None;
+            }
+            Some(Device {
+                id: id.to_string(),
+                status: status.trim().to_string(),
+            })
+        })
+        .collect()
 }
 
 struct ChannelWriter {
@@ -266,5 +440,44 @@ impl Write for ChannelWriter {
 
     fn flush(&mut self) -> IoResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_devices_body_handles_mdns_serial_with_spaces() {
+        // Raw `host:devices` body captured from platform-tools 37 while a
+        // paired wireless-debugging phone was auto-connected twice over mDNS.
+        // adb_client 3.2.x rejects the whole list with "Regex parsing error:
+        // missing field" because of the " (2)" serial.
+        let body = b"adb-326662414679-0jpMxf (2)._adb-tls-connect._tcp\tdevice\n\
+                     adb-326662414679-0jpMxf._adb-tls-connect._tcp\tdevice\n";
+        let devices = parse_devices_body(body);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(
+            devices[0].id,
+            "adb-326662414679-0jpMxf (2)._adb-tls-connect._tcp"
+        );
+        assert_eq!(devices[0].status, "device");
+        assert_eq!(
+            devices[1].id,
+            "adb-326662414679-0jpMxf._adb-tls-connect._tcp"
+        );
+        assert_eq!(devices[1].status, "device");
+    }
+
+    #[test]
+    fn parse_devices_body_skips_malformed_lines() {
+        let body =
+            b"192.168.1.44:5555\tdevice\nsome garbage line\nemulator-5554\toffline\n\n";
+        let devices = parse_devices_body(body);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].id, "192.168.1.44:5555");
+        assert_eq!(devices[0].status, "device");
+        assert_eq!(devices[1].id, "emulator-5554");
+        assert_eq!(devices[1].status, "offline");
     }
 }
